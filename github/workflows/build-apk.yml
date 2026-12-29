@@ -1,0 +1,137 @@
+name: Build Makkah Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          yes | sdkmanager --licenses
+
+      - name: Find and extract project ZIP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mapfile -t zips < <(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f -iname '*.zip' \
+            ! -path '*/.git/*' | sort)
+
+          if [[ "${#zips[@]}" -eq 0 ]]; then
+            echo "::error::No ZIP file found in the repository."
+            exit 1
+          fi
+
+          if [[ "${#zips[@]}" -gt 1 ]]; then
+            echo "::error::More than one ZIP found. Keep one project ZIP in the repository root, or modify this workflow to select one."
+            printf '%s\n' "${zips[@]}"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/makkah-extracted"
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/makkah-extracted"
+          echo "ZIP_FILE=${zips[0]}" >> "$GITHUB_ENV"
+
+      - name: Locate legacy Android project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mapfile -t candidates < <(
+            find "$RUNNER_TEMP/makkah-extracted" -type f -name AndroidManifest.xml \
+              -printf '%h\n' |
+            while IFS= read -r dir; do
+              if [[ -f "$dir/src/com/abdalrahman/makkah3d/MainActivity.java" ]] &&
+                 [[ -d "$dir/assets/www" ]] &&
+                 [[ -f "$dir/build.sh" ]]; then
+                printf '%s\n' "$dir"
+              fi
+            done
+          )
+
+          if [[ "${#candidates[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one legacy Three.js Android project, found ${#candidates[@]}."
+            echo "The Unreal Engine 5 foundation itself cannot be compiled into an APK by this Android-only workflow."
+            exit 1
+          fi
+
+          echo "ANDROID_PROJECT=${candidates[0]}" >> "$GITHUB_ENV"
+          echo "Found Android project: ${candidates[0]}"
+
+      - name: Build JavaScript bundle
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        run: |
+          npx --yes esbuild src_js/main.js \
+            --bundle --format=iife --target=chrome80 --minify \
+            --outfile=assets/www/bundle.js
+
+      - name: Create temporary debug signing key
+        shell: bash
+        run: |
+          keytool -genkeypair -noprompt \
+            -keystore "$RUNNER_TEMP/makkah-debug.keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=GitHub Actions,C=EG"
+
+          echo "APK_KEYSTORE=$RUNNER_TEMP/makkah-debug.keystore" >> "$GITHUB_ENV"
+          echo "APK_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+          echo "APK_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+          echo "APK_KEY_PASSWORD=android" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-35" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_VERSION=35.0.0" >> "$GITHUB_ENV"
+
+      - name: Build signed debug APK
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        env:
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
+          JAVA_HOME: ${{ env.JAVA_HOME }}
+          VERSION_CODE: "2"
+          VERSION_NAME: "1.1"
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Prepare APK artifact
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "${ANDROID_PROJECT}/build/app.signed.apk" \
+            "$GITHUB_WORKSPACE/output/Makkah3D-debug.apk"
+          test -s "$GITHUB_WORKSPACE/output/Makkah3D-debug.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Makkah3D-debug-APK
+          path: output/Makkah3D-debug.apk
+          if-no-files-found: error
+          retention-days: 14
